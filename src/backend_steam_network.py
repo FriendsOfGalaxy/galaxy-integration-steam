@@ -434,12 +434,13 @@ class SteamNetworkBackend(BackendInterface):
             await self._websocket_client.refresh_game_stats(game_ids.copy())
         else:
             logger.info("Game stats import already in progress")
-        await self._stats_cache.wait_ready(
-            10 * 60
-        )  # Don't block future imports in case we somehow don't receive one of the responses
-        logger.info("Finished achievements context prepare")
+        return self._stats_cache
 
     async def get_unlocked_achievements(self, game_id: str, context: Any) -> List[Achievement]:
+        if hasattr(context, "wait_ready"):
+            await context.wait_ready(
+                10 * 60
+            )  # Don't block future imports in case we somehow don't receive one of the responses
         logger.info(f"Asked for achievs for {game_id}")
         game_stats = self._stats_cache.get(game_id)
         achievements = []
@@ -468,12 +469,13 @@ class SteamNetworkBackend(BackendInterface):
             await self._websocket_client.refresh_game_times()
         else:
             logger.info("Game stats import already in progress")
-        await self._times_cache.wait_ready(
-            10 * 60
-        )  # Don't block future imports in case we somehow don't receive one of the responses
-        logger.info("Finished game times context prepare")
+        return self._times_cache
 
     async def get_game_time(self, game_id: str, context: Dict[int, int]) -> GameTime:
+        if hasattr(context, "wait_ready"):
+            await context.wait_ready(
+                10 * 60
+            )  # Don't block future imports in case we somehow don't receive one of the responses
         time_played = self._times_cache.get(game_id, {}).get("time_played")
         last_played = self._times_cache.get(game_id, {}).get("last_played")
         if last_played == GAME_DOES_NOT_SUPPORT_LAST_PLAYED_VALUE:
