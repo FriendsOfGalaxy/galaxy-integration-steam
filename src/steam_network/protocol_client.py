@@ -308,11 +308,11 @@ class ProtocolClient:
         #pass
 
     async def import_game_times(self):
-        self._protobuf_client.job_list.append({"job_name": "import_game_times"})
+        self._protobuf_client.job_list.insert(0, {"job_name": "import_game_times"})
         #pass
 
     async def retrieve_collections(self):
-        self._protobuf_client.job_list.append({"job_name": "import_collections"})
+        self._protobuf_client.job_list.insert(0, {"job_name": "import_collections"})
         await self._protobuf_client.collections['event'].wait()
         collections = self._protobuf_client.collections['collections'].copy()
         self._protobuf_client.collections['event'].clear()
