@@ -42,7 +42,7 @@ class UserInfoCache:
                 'account_username': self._account_username,
                 'persona_name': self._persona_name,
             }
-            creds = SecureCredentialStorage.encrypt_credentials_v3(raw_creds)
+            creds = SecureCredentialStorage.encrypt_credentials_v4(raw_creds)
         return creds
 
     def from_dict(self, lookup: Dict[str, str]):

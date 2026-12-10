@@ -128,3 +128,32 @@ def __system_id() -> bytes:
         _system_id_cache = __system_id_impl()
 
     return _system_id_cache
+
+
+# v4: key material that is stable across reboots.
+# v3 used uuid.getnode(), which on some PCs is not a real MAC address but a random value that changes on every
+# reboot (multicast bit set), so the credentials could not be decrypted after a PC restart.
+# The Windows MachineGuid is fixed per Windows installation and does not change on reboot.
+def _windows_machine_guid() -> str:
+    import winreg
+    with winreg.OpenKey(
+        winreg.HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Cryptography",
+        0,
+        winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+    ) as key:
+        value, _ = winreg.QueryValueEx(key, "MachineGuid")
+    value = str(value).strip()
+    if not value:
+        raise ValueError("MachineGuid is empty")
+    return value
+
+
+def machine_id_v4() -> bytes:
+    """Generate machine ID v4 (stable across reboots). Raises if the stable ID cannot be read."""
+    import getpass
+    if platform.system() == "Windows":
+        guid = _windows_machine_guid()
+        return hashlib.sha256(f"v4|{getpass.getuser()}|{guid}".encode()).digest()
+    # other platforms: keep the previous behaviour
+    return machine_id_v3()

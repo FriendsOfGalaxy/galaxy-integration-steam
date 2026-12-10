@@ -6,7 +6,7 @@ import logging
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
-from .machine_id import machine_id_v2, machine_id_v3
+from .machine_id import machine_id_v2, machine_id_v3, machine_id_v4
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +16,7 @@ SENSITIVE_FIELDS = ['steam_id', 'refresh_token', 'account_username', 'persona_na
 # Format versions
 FORMAT_VERSION_V2_ENCRYPTED = 'v2_encrypted'
 FORMAT_VERSION_V3_ENCRYPTED = 'v3_encrypted'
+FORMAT_VERSION_V4_ENCRYPTED = 'v4_encrypted'  # key derived from the Windows MachineGuid
 
 # Dictionary keys
 KEY_FORMAT_VERSION = '_format_version'
@@ -104,6 +105,35 @@ class SecureCredentialStorage:
         key = SecureCredentialStorage._derive_key_v3()
         return SecureCredentialStorage._decrypt_credentials_with_key(encrypted_creds, key)
     
+    # v4: same AES-GCM scheme, key derived from a value that survives reboots
+    @staticmethod
+    def encrypt_credentials_v4(credentials: dict) -> dict:
+        """Encrypt sensitive credentials (v4). Falls back to v3 if the stable machine ID is unavailable."""
+        try:
+            key = SecureCredentialStorage._derive_key(machine_id_v4())
+        except Exception as e:
+            logger.warning(f"Stable machine ID unavailable ({e!r}), storing credentials in v3 format")
+            return SecureCredentialStorage.encrypt_credentials_v3(credentials)
+        aesgcm = AESGCM(key)
+
+        encrypted_creds = {}
+        for field, value in credentials.items():
+            if field in SENSITIVE_FIELDS:
+                nonce = os.urandom(12)
+                encrypted_data = aesgcm.encrypt(nonce, value.encode('utf-8'), None)
+                encrypted_creds[field] = base64.b64encode(nonce + encrypted_data).decode('utf-8')
+            else:
+                encrypted_creds[field] = value
+
+        encrypted_creds[KEY_FORMAT_VERSION] = FORMAT_VERSION_V4_ENCRYPTED
+        return encrypted_creds
+
+    @staticmethod
+    def decrypt_credentials_v4(encrypted_creds: dict) -> dict:
+        """Decrypt sensitive credentials (v4)"""
+        key = SecureCredentialStorage._derive_key(machine_id_v4())
+        return SecureCredentialStorage._decrypt_credentials_with_key(encrypted_creds, key)
+
     @staticmethod
     def decrypt_credentials(credentials: dict) -> dict:
         """Decrypt credentials with automatic format detection.
@@ -126,6 +156,8 @@ class SecureCredentialStorage:
                 return SecureCredentialStorage.decrypt_credentials_v2(credentials)
             elif format_version == FORMAT_VERSION_V3_ENCRYPTED:
                 return SecureCredentialStorage.decrypt_credentials_v3(credentials)
+            elif format_version == FORMAT_VERSION_V4_ENCRYPTED:
+                return SecureCredentialStorage.decrypt_credentials_v4(credentials)
             # Unknown format version - assume Base64 (fall through)
         
         # No format version or unknown format version - assume Base64 encoded (not encrypted)

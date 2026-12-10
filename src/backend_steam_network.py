@@ -359,7 +359,9 @@ class SteamNetworkBackend(BackendInterface):
         # Save migrated credentials back to Galaxy if migration occurred
         if self._user_info_cache.is_initialized():
             migrated_creds = self._user_info_cache.to_dict()
-            if migrated_creds != stored_credentials:  # Migration occurred
+            # Encryption uses a random nonce, so the encrypted dicts never compare equal:
+            # re-save only when the stored data is not in the current format yet.
+            if stored_credentials.get('_format_version') != migrated_creds.get('_format_version'):  # Migration occurred (now to v4)
                 logger.info("Credentials were migrated, saving new format to Galaxy")
                 self._store_credentials(migrated_creds)
 
