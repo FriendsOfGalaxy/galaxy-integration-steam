@@ -19,7 +19,7 @@ from .pytest_asyncio_helpers import resolve_async_fixture
 from steam_network.websocket_client import WebSocketClient, RECONNECT_INTERVAL_SECONDS
 from steam_network.websocket_list import WebSocketList
 from steam_network.protocol_client import UserActionRequired
-from steam_network.enums import TwoFactorMethod
+from steam_network.enums import TwoFactorMethod, AuthCall
 from steam_network.friends_cache import FriendsCache
 from steam_network.games_cache import GamesCache
 from steam_network.stats_cache import StatsCache
@@ -733,3 +733,85 @@ async def test_handling_backend_not_available_during_password_auth(
             call(next_socket, max_size=ANY, ssl=ANY),
         ]
     )
+
+
+def _finalize_login_results(*results):
+    """finalize_login replacement returning (or raising) the given results in order"""
+    results = list(results)
+    calls = []
+
+    async def finalize_login(*args, **kwargs):
+        calls.append(args)
+        result = results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    return finalize_login, calls
+
+
+@pytest.mark.asyncio
+async def test_token_logon_is_retried_on_next_cm(client, protocol_client, user_info_cache):
+    """A token logon interrupted by TryAnotherCM (BackendNotAvailable) must be sent again on the next CM,
+    without waiting for a new request from the plugin side (it is still waiting for the first answer)."""
+    client_instance = await resolve_async_fixture(client)
+    client_instance._protocol_client = protocol_client
+    user_info_cache.is_initialized.return_value = True
+    protocol_client.finalize_login, calls = _finalize_login_results(
+        BackendNotAvailable(), UserActionRequired.NoActionRequired
+    )
+    loop = asyncio.get_running_loop()
+    await client_instance.communication_queues["websocket"].put({'mode': AuthCall.TOKEN})
+
+    # first CM refuses the logon
+    with pytest.raises(BackendNotAvailable):
+        await client_instance._all_auth_calls(loop.create_future())
+    # reconnected to the next CM: the same request is retried
+    await asyncio.wait_for(client_instance._all_auth_calls(loop.create_future()), 1)
+
+    assert len(calls) == 2
+    assert client_instance.communication_queues["websocket"].empty()
+    assert client_instance.communication_queues["plugin"].get_nowait() == {'auth_result': UserActionRequired.NoActionRequired}
+    assert client_instance.communication_queues["plugin"].empty()
+
+
+@pytest.mark.asyncio
+async def test_logon_again_automatically_after_reconnect(client, protocol_client, user_info_cache):
+    """After a successful logon, a dropped connection must not leave the plugin connected but logged off."""
+    client_instance = await resolve_async_fixture(client)
+    client_instance._protocol_client = protocol_client
+    user_info_cache.is_initialized.return_value = True
+    protocol_client.finalize_login, calls = _finalize_login_results(
+        UserActionRequired.NoActionRequired, UserActionRequired.NoActionRequired
+    )
+    loop = asyncio.get_running_loop()
+
+    await client_instance.communication_queues["websocket"].put({'mode': AuthCall.TOKEN})
+    await asyncio.wait_for(client_instance._all_auth_calls(loop.create_future()), 1)
+    assert client_instance.communication_queues["plugin"].get_nowait() == {'auth_result': UserActionRequired.NoActionRequired}
+
+    # connection dropped and re-established: nobody sends a new request
+    await asyncio.wait_for(client_instance._all_auth_calls(loop.create_future()), 1)
+
+    assert len(calls) == 2
+    # nobody waits for the result of the automatic logon
+    assert client_instance.communication_queues["plugin"].empty()
+
+
+@pytest.mark.asyncio
+async def test_rejected_automatic_logon_requires_new_login(client, protocol_client, user_info_cache):
+    client_instance = await resolve_async_fixture(client)
+    client_instance._protocol_client = protocol_client
+    client_instance._logged_on = True
+    user_info_cache.is_initialized.return_value = True
+    protocol_client.finalize_login, calls = _finalize_login_results(UserActionRequired.InvalidAuthData)
+    loop = asyncio.get_running_loop()
+
+    # after the rejection the client waits for a new login request from the plugin
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(client_instance._all_auth_calls(loop.create_future()), 0.5)
+
+    assert len(calls) == 1
+    user_info_cache.Clear.assert_called_once_with()
+    assert client_instance._logged_on is False
+    assert client_instance.communication_queues["plugin"].empty()

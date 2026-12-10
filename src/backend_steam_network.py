@@ -2,7 +2,7 @@ import asyncio
 import logging
 import ssl
 from contextlib import suppress
-from typing import Callable, List, Any, Dict, Union, Coroutine, cast
+from typing import Callable, List, Any, Dict, Union, Coroutine, Optional, cast
 from urllib import parse
 from pprint import pformat
 
@@ -13,6 +13,7 @@ from galaxy.api.errors import (
     UnknownBackendResponse,
     UnknownError,
     BackendTimeout,
+    BackendNotAvailable,
 )
 from galaxy.api.types import (
     Game,
@@ -59,6 +60,7 @@ logger = logging.getLogger(__name__)
 
 GAME_CACHE_IS_READY_TIMEOUT = 90
 USER_INFO_CACHE_INITIALIZED_TIMEOUT = 30
+AUTH_STEP_TIMEOUT = 180
 
 GAME_DOES_NOT_SUPPORT_LAST_PLAYED_VALUE = 86400
 STEAMCOMMUNITY_PROFILE_BASE_URL = "https://steamcommunity.com/profiles/"
@@ -117,6 +119,7 @@ class SteamNetworkBackend(BackendInterface):
         )
 
         self._update_owned_games_task : Task[None] = asyncio.create_task(asyncio.sleep(0))
+        self._steam_run_task : Optional[Task[None]] = None
         self._owned_games_parsed : bool = False
 
         self._load_persistent_cache()
@@ -130,7 +133,8 @@ class SteamNetworkBackend(BackendInterface):
         await self._websocket_client.wait_closed()
 
         await self._cancel_task(self._update_owned_games_task)
-        await self._cancel_task(self._steam_run_task)
+        if self._steam_run_task is not None:
+            await self._cancel_task(self._steam_run_task)
 
     async def _cancel_task(self, task):
         with suppress(asyncio.CancelledError):
@@ -168,15 +172,27 @@ class SteamNetworkBackend(BackendInterface):
 
     # authentication
 
+    async def _send_auth_request(self, request: Dict[str, Any]):
+        # drop answers left over from a request we already gave up on (timeout),
+        # so they are not mistaken for the answer to this new request.
+        plugin_queue = self._websocket_client.communication_queues["plugin"]
+        while not plugin_queue.empty():
+            stale = plugin_queue.get_nowait()
+            logger.info("Dropping stale auth result: " + pformat(stale))
+        await self._websocket_client.communication_queues["websocket"].put(request)
+
     async def _get_websocket_auth_step(self) -> UserActionRequired:
         try:
+            # Leave room for at least one CM switch: a refusing CM answers TryAnotherCM only after ~60s,
+            # and the websocket client then retries the same request on the next CM.
             result = await asyncio.wait_for(
-                self._websocket_client.communication_queues["plugin"].get(), 60
+                self._websocket_client.communication_queues["plugin"].get(), AUTH_STEP_TIMEOUT
             )
             logger.info("plugin received: " + pformat(result))
             return result["auth_result"]
         except asyncio.TimeoutError:
-            raise BackendTimeout()
+            # retryable for Galaxy ("Offline. Retry") instead of a hard failure
+            raise BackendNotAvailable()
 
     def _get_mobile_confirm_kwargs(self, allowed_methods: Dict[TwoFactorMethod, str]):
         fallbackData = {}
@@ -227,7 +243,7 @@ class SteamNetworkBackend(BackendInterface):
         user = params["username"][0]
         pws = self.sanitize_string(params["password"][0])
 
-        await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.RSA_AND_LOGIN, 'username' : user, 'password' : pws })
+        await self._send_auth_request({'mode': AuthCall.RSA_AND_LOGIN, 'username' : user, 'password' : pws })
         result = await self._get_websocket_auth_step()
         if (result == UserActionRequired.NoActionConfirmLogin):
             #we still don't have the 2FA Confirmation. that's actually required for NoAction, but instead of waiting for us to input 2FA, it immediately returns what we need.
@@ -256,7 +272,7 @@ class SteamNetworkBackend(BackendInterface):
         if ("code" not in params):
             return next_step_response_simple(fallback, True)
         code = params["code"][0].strip()
-        await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.UPDATE_TWO_FACTOR, 'two-factor-code' : code, 'two-factor-method' : method })
+        await self._send_auth_request({'mode': AuthCall.UPDATE_TWO_FACTOR, 'two-factor-code' : code, 'two-factor-method' : method })
         result = await self._get_websocket_auth_step()
         if (result == UserActionRequired.NoActionConfirmLogin):
             return await self._handle_steam_guard_check(fallback, False)
@@ -304,7 +320,7 @@ class SteamNetworkBackend(BackendInterface):
         If the poll fails with the Result "Expired", returns UserActionRequired.TwoFactorExpired
         If the poll otherwise fails, it return UserActionRequired.InvalidAuthData
         """
-        await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.POLL_TWO_FACTOR, 'is-confirm' : is_confirm})
+        await self._send_auth_request({'mode': AuthCall.POLL_TWO_FACTOR, 'is-confirm' : is_confirm})
 
         #can return NoActionConfirmToken, NoActionConfirmLogin (poll succeeded, but we haven't logged in ye)
         return await self._get_websocket_auth_step()
@@ -315,7 +331,7 @@ class SteamNetworkBackend(BackendInterface):
 
         """
         if (self._user_info_cache.is_initialized()):
-            await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.TOKEN})
+            await self._send_auth_request({'mode': AuthCall.TOKEN})
             result = await self._get_websocket_auth_step()
             if (result != UserActionRequired.NoActionRequired):
                 logger.warning("Unexpected Action Required after normal login. Nothing to fall back to")
@@ -327,7 +343,10 @@ class SteamNetworkBackend(BackendInterface):
             raise UnknownBackendResponse()
 
     async def authenticate(self, stored_credentials=None):
-        self._steam_run_task = asyncio.create_task(self._websocket_client.run())
+        # Galaxy calls authenticate again on "Retry": do not start a second websocket loop
+        # that would compete with the first one for the same request queues.
+        if self._steam_run_task is None or self._steam_run_task.done():
+            self._steam_run_task = asyncio.create_task(self._websocket_client.run())
         if stored_credentials is None:
             return next_step_response_simple(DisplayUriHelper.LOGIN)
         else:
@@ -345,7 +364,7 @@ class SteamNetworkBackend(BackendInterface):
                 self._store_credentials(migrated_creds)
 
         if (self._user_info_cache.is_initialized()):
-            await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.TOKEN})
+            await self._send_auth_request({'mode': AuthCall.TOKEN})
             result = await self._get_websocket_auth_step()
             if (result != UserActionRequired.NoActionRequired):
                 logger.info("Unexpected Action Required after token login. " + str(result) + ". Can be caused when credentials expire or are deactivated. Falling back to normal login")
