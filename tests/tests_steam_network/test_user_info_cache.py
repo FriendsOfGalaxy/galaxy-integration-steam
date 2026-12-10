@@ -7,7 +7,8 @@ from steam_network.secure_credential_storage import (
     SecureCredentialStorage,
     KEY_FORMAT_VERSION,
     FORMAT_VERSION_V2_ENCRYPTED,
-    FORMAT_VERSION_V3_ENCRYPTED
+    FORMAT_VERSION_V3_ENCRYPTED,
+    FORMAT_VERSION_V4_ENCRYPTED,
 )
 
 _STEAM_ID = 123
@@ -44,18 +45,18 @@ encrypted_serialized_creds = {
 
 
 def test_credentials_cache_store_encrypted():
-    """Test storing credentials with v3 encrypted format (current default)"""
-    # Create v3 encrypted format for the test
-    encrypted_serialized_creds_v3 = {
+    """Test storing credentials with v4 encrypted format (current default)"""
+    # Create v4 encrypted format for the test
+    encrypted_serialized_creds_v4 = {
         'steam_id': 'encrypted_steam_id_data',
         'refresh_token': 'encrypted_refresh_token_data',
         'account_username': 'encrypted_account_username_data',
         'persona_name': 'encrypted_persona_name_data',
-        KEY_FORMAT_VERSION: FORMAT_VERSION_V3_ENCRYPTED
+        KEY_FORMAT_VERSION: FORMAT_VERSION_V4_ENCRYPTED
     }
     
-    with patch.object(SecureCredentialStorage, 'encrypt_credentials_v3') as mock_encrypt:
-        mock_encrypt.return_value = encrypted_serialized_creds_v3
+    with patch.object(SecureCredentialStorage, 'encrypt_credentials_v4') as mock_encrypt:
+        mock_encrypt.return_value = encrypted_serialized_creds_v4
         
         user_info_cache = UserInfoCache()
         user_info_cache.steam_id = _STEAM_ID
@@ -66,9 +67,9 @@ def test_credentials_cache_store_encrypted():
         assert user_info_cache.initialized.is_set()
         
         result = user_info_cache.to_dict()
-        assert result == encrypted_serialized_creds_v3
+        assert result == encrypted_serialized_creds_v4
         assert KEY_FORMAT_VERSION in result
-        assert result[KEY_FORMAT_VERSION] == FORMAT_VERSION_V3_ENCRYPTED
+        assert result[KEY_FORMAT_VERSION] == FORMAT_VERSION_V4_ENCRYPTED
 
 
 def test_credentials_cache_load_encrypted():
@@ -185,7 +186,7 @@ def test_credentials_cache_to_dict_empty():
 
 def test_credentials_cache_roundtrip():
     """Test complete roundtrip: store -> load"""
-    with patch.object(SecureCredentialStorage, 'encrypt_credentials_v3') as mock_encrypt:
+    with patch.object(SecureCredentialStorage, 'encrypt_credentials_v4') as mock_encrypt:
         with patch.object(SecureCredentialStorage, 'decrypt_credentials') as mock_decrypt:
             # Setup mocks
             mock_encrypt.return_value = encrypted_serialized_creds
@@ -374,3 +375,54 @@ def test_user_info_cache_clear():
     assert user_info_cache.refresh_token is None
     assert user_info_cache.access_token is None
     assert not user_info_cache.is_initialized()
+
+
+# Tests for v4 encryption (key material stable across reboots)
+_RAW_CREDS = {
+    'steam_id': str(_STEAM_ID),
+    'refresh_token': _REFRESH_TOKEN,
+    'account_username': _ACCOUNT_USERNAME,
+    'persona_name': _PERSONA_NAME,
+}
+
+
+def test_encrypt_decrypt_v4_roundtrip():
+    """v4 credentials can be decrypted as long as the machine ID is the same (e.g. after a reboot)"""
+    with patch('steam_network.secure_credential_storage.machine_id_v4', return_value=b'stable-machine-id'):
+        encrypted = SecureCredentialStorage.encrypt_credentials_v4(_RAW_CREDS)
+        assert encrypted[KEY_FORMAT_VERSION] == FORMAT_VERSION_V4_ENCRYPTED
+        assert encrypted['refresh_token'] != _REFRESH_TOKEN
+
+        decrypted = SecureCredentialStorage.decrypt_credentials(encrypted)
+
+    for field, value in _RAW_CREDS.items():
+        assert decrypted[field] == value
+
+
+def test_decrypt_v4_fails_with_other_machine_id():
+    with patch('steam_network.secure_credential_storage.machine_id_v4', return_value=b'machine-a'):
+        encrypted = SecureCredentialStorage.encrypt_credentials_v4(_RAW_CREDS)
+    with patch('steam_network.secure_credential_storage.machine_id_v4', return_value=b'machine-b'):
+        with pytest.raises(ValueError):
+            SecureCredentialStorage.decrypt_credentials(encrypted)
+
+
+def test_encrypt_v4_falls_back_to_v3_when_machine_id_unavailable():
+    with patch('steam_network.secure_credential_storage.machine_id_v4', side_effect=OSError("no MachineGuid")):
+        with patch.object(SecureCredentialStorage, 'encrypt_credentials_v3') as mock_encrypt_v3:
+            mock_encrypt_v3.return_value = encrypted_serialized_creds
+            result = SecureCredentialStorage.encrypt_credentials_v4(_RAW_CREDS)
+
+    mock_encrypt_v3.assert_called_once_with(_RAW_CREDS)
+    assert result == encrypted_serialized_creds
+
+
+def test_decrypt_credentials_v4_format():
+    """Test decrypt_credentials() detects v4 format correctly"""
+    encrypted_v4 = {**encrypted_serialized_creds, KEY_FORMAT_VERSION: FORMAT_VERSION_V4_ENCRYPTED}
+    with patch.object(SecureCredentialStorage, 'decrypt_credentials_v4') as mock_decrypt_v4:
+        mock_decrypt_v4.return_value = dict(_RAW_CREDS)
+        result = SecureCredentialStorage.decrypt_credentials(encrypted_v4)
+
+    mock_decrypt_v4.assert_called_once_with(encrypted_v4)
+    assert result['steam_id'] == str(_STEAM_ID)

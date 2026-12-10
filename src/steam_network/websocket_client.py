@@ -81,6 +81,12 @@ class WebSocketClient:
 
         self._steam_polling_data : Optional[SteamPollingData] = None
 
+        # Keep the auth request being processed, so that it is retried on the next CM
+        # when the connection is dropped (e.g. TryAnotherCM) instead of being lost.
+        self._pending_auth_request : Optional[Dict[str, Any]] = None
+        # True once the token logon succeeded; after a reconnect we log on again automatically.
+        self._logged_on : bool = False
+
     async def run(self, create_future_factory: Callable[[], Future]=asyncio_future):
         #this loop lets us recover from certain errors by restarting the tasks that handle logging in and receiving information from Steam.
         #we expect it to run once, close down normally, then break the while loop. But when we hit an error we can recover from, we need to start over. 
@@ -144,7 +150,9 @@ class WebSocketClient:
                 logger.error("Authentication lost mid use. resetting the run and auth tasks so they are ready for the user to log in again.")
                 #all calls from the gog client check the user info cache before running. by clearing it here, these calls will realize 
                 #we are not authenticated. They will throw an error, which gog will handle by notifying the user authentication was lost.
-                self._user_info_cache.Clear() 
+                self._user_info_cache.Clear()
+                self._logged_on = False  # no credentials left: do not try an automatic logon
+                self._pending_auth_request = None
             except Exception as e:
                 logger.error(f"Failed to establish authenticated WebSocket connection {repr(e)}")
                 logger.error(format_exc())
@@ -246,8 +254,20 @@ class WebSocketClient:
                 logger.info(f"Put {ret_code} in the queue, waiting for other side to receive")
 
             ret_code = None
-            response : Dict[str,Any] = await self.communication_queues['websocket'].get()
-            logger.info(f" Got {response.keys()} from queue")
+            auto_relogon = False
+            if self._pending_auth_request is not None:
+                # the previous connection died while this request was in progress: retry it here
+                response : Dict[str,Any] = self._pending_auth_request
+                logger.info("Retrying auth request interrupted by a reconnect")
+            elif self._logged_on and self._user_info_cache.is_initialized():
+                # we were logged on before the reconnect: log on again with the stored refresh token
+                response = {'mode': AuthCall.TOKEN}
+                auto_relogon = True
+                logger.info("Reconnected after a successful logon, logging on again with the stored token")
+            else:
+                response = await self.communication_queues['websocket'].get()
+                logger.info(f" Got {response.keys()} from queue")
+            self._pending_auth_request = None if auto_relogon else response
 
             #auth flow changes (version 1.0.4+): Now, instead of just using the client login call, we need to do a few more steps. 
             #Each of these steps is represented by an AuthCall enum value, and the backend sends us this value along with what they want us to do.
@@ -299,7 +319,19 @@ class WebSocketClient:
                 ret_code = UserActionRequired.InvalidAuthData
 
             logger.info(f"Response from auth {ret_code}")
+            # the request got an answer, so it no longer needs to be retried
+            self._pending_auth_request = None
+
+            if auto_relogon and ret_code != UserActionRequired.NoActionRequired:
+                # stored token was rejected after a reconnect: nobody waits for this result, so do not queue it.
+                # Clearing the cache makes Galaxy calls raise AuthenticationRequired, so the user is asked to log in again.
+                logger.warning(f"Automatic logon after reconnect failed ({ret_code}), waiting for a new login")
+                self._logged_on = False
+                self._user_info_cache.Clear()
+                ret_code = None
 
         logger.info("Finished authentication")
+        self._logged_on = True
 
-        await self.communication_queues['plugin'].put({'auth_result': ret_code})
+        if not auto_relogon:
+            await self.communication_queues['plugin'].put({'auth_result': ret_code})

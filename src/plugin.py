@@ -239,7 +239,7 @@ class SteamPlugin(Plugin):
             self._update_local_games_task = asyncio.create_task(self._update_local_games())
 
         if self._pushing_cache_task.done() and self._persistent_storage_state.modified:
-            self._pushing_cache = asyncio.create_task(self._push_cache())
+            self._pushing_cache_task = asyncio.create_task(self._push_cache())
 
     async def get_local_games(self):
         loop = asyncio.get_running_loop()
